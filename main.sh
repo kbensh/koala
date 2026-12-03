@@ -216,49 +216,66 @@ main() {
         done
 
         DOCKER_IMAGE=${KOALA_DOCKER_IMAGE:-ghcr.io/binpash/benchmarks:latest}
+        container_workdir=${KOALA_CONTAINER_WORKDIR:-/benchmarks}
         log 1 "Launching KOALA in $KOALA_CONTAINER_CMD container ($DOCKER_IMAGE)"
         log 2 "Pulling image: $DOCKER_IMAGE"
         $KOALA_CONTAINER_CMD pull "$DOCKER_IMAGE"
 
-        USER_FLAGS="-u $(id -u):$(id -g) -e HOST_UID=$(id -u) -e HOST_GID=$(id -g)"
+        HOST_UID=$(id -u)
+        HOST_GID=$(id -g)
+
+        # Forward any extra run options, such as a bind mount, before the image.
+        start_container() {
+            log 2 "Container startup: image='$DOCKER_IMAGE' workdir='$container_workdir' shell='$KOALA_SHELL' mount options='${*:-none}'" >&2
+            $KOALA_CONTAINER_CMD run --rm -d \
+                -e HOME="$container_workdir" \
+                -u 0:0 \
+                -e HOST_UID="$HOST_UID" \
+                -e HOST_GID="$HOST_GID" \
+                -w "$container_workdir" \
+                -e KOALA_SHELL="$KOALA_SHELL" \
+                "$@" \
+                "$DOCKER_IMAGE" sleep infinity
+        }
 
         if [ "$prune" = "true" ]; then
             log 1 "Running with prune mode: starting clean container"
-            log 2 "Docker run cmd (prune):"
-            log 2 "  $KOALA_CONTAINER_CMD run --rm \\"
-            log 2 "    -e HOME=/benchmarks \\"
-            log 2 "    $USER_FLAGS \\"
-            log 2 "    $DOCKER_IMAGE \\"
-            log 2 "    -w /benchmarks \\"
-            log 2 "    bash -c \"git config --global --add safe.directory /benchmarks && ./setup.sh && ./main.sh \\\"$BENCHMARK\\\" $args $main_args --bare\""
-
-            $KOALA_CONTAINER_CMD run --rm \
-                -e HOME=/benchmarks \
-                $USER_FLAGS \
-                "$DOCKER_IMAGE" \
-                -w "/benchmarks" \
-                bash -c "git config --global --add safe.directory /benchmarks && ./setup.sh && ./main.sh \"$BENCHMARK\" $args $main_args --bare"
+            CONTAINER_ID=$(start_container)
         else
-            log 1 "Mounting $TOP to /benchmarks in the container"
-            log 2 "Docker run cmd (mount):"
-            log 2 "  $KOALA_CONTAINER_CMD run --rm \\"
-            log 2 "    -e HOME=/benchmarks \\"
-            log 2 "    -v $TOP:/benchmarks \\"
-            log 2 "    -w /benchmarks \\"
-            log 2 "    -e KOALA_SHELL=$KOALA_SHELL \\"
-            log 2 "    $USER_FLAGS \\"
-            log 2 "    $DOCKER_IMAGE \\"
-            log 2 "    bash -c \"git config --global --add safe.directory /benchmarks && ./setup.sh && ./main.sh \\\"$BENCHMARK\\\" $args $main_args --bare\""
-
-            $KOALA_CONTAINER_CMD run --rm \
-                -e HOME=/benchmarks \
-                -v "$TOP":/benchmarks \
-                -w "/benchmarks" \
-                -e KOALA_SHELL="$KOALA_SHELL" \
-                $USER_FLAGS \
-                "$DOCKER_IMAGE" \
-                bash -c "git config --global --add safe.directory /benchmarks && ./setup.sh && ./main.sh \"$BENCHMARK\" $args $main_args --bare"
+            log 1 "Mounting $TOP to $container_workdir in the container"
+            CONTAINER_ID=$(start_container -v "$TOP:$container_workdir")
         fi
+
+        trap '$KOALA_CONTAINER_CMD rm -f "$CONTAINER_ID" >/dev/null' EXIT
+
+        container_exec() {
+            log 2 "$KOALA_CONTAINER_CMD exec $*" >&2
+            $KOALA_CONTAINER_CMD exec "$@"
+        }
+
+        run_as_root() {
+            container_exec -u 0:0 "$CONTAINER_ID" "$@"
+        }
+
+        run_as_user() {
+            container_exec -u "$HOST_UID:$HOST_GID" "$CONTAINER_ID" "$@"
+        }
+
+        if ! run_as_root getent passwd "$HOST_UID" >/dev/null; then
+            run_as_root useradd -m -U \
+                -s /bin/bash \
+                -u "$HOST_UID" \
+                developer || return 1
+        fi
+
+        run_as_root sh -c 'echo "#${HOST_UID} ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/developer' || return 1
+        run_as_root chmod 0440 /etc/sudoers.d/developer || return 1
+
+        run_as_root git config --system --add safe.directory "$container_workdir" &&
+            run_as_root rm -f /tmp/sudo &&
+            run_as_user ./setup.sh &&
+            run_as_user ./main.sh "$BENCHMARK" $args $main_args --bare
+
         exit $?
     fi
 
